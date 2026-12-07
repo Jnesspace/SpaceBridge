@@ -1,6 +1,9 @@
 package client
 
-import graphql "github.com/hasura/go-graphql-client"
+import (
+	graphql "github.com/hasura/go-graphql-client"
+	"github.com/jnesspace/spacebridge/internal/models"
+)
 
 // SpacesQuery is the GraphQL query for fetching all spaces.
 type SpacesQuery struct {
@@ -38,17 +41,33 @@ type StacksQuery struct {
 		ManagesStateFile       graphql.Boolean  `graphql:"managesStateFile"`
 		Labels                 []graphql.String `graphql:"labels"`
 		AdditionalProjectGlobs []graphql.String `graphql:"additionalProjectGlobs"`
-		VendorConfig struct {
-			Typename  graphql.String `graphql:"__typename"`
-			Terraform struct {
-				Version                    *graphql.String `graphql:"version"`
-				WorkflowTool               *graphql.String `graphql:"workflowTool"`
-				ExternalStateAccessEnabled graphql.Boolean `graphql:"externalStateAccessEnabled"`
+		VendorConfig           struct {
+			Typename       graphql.String              `graphql:"__typename"`
+			Ansible        models.AnsibleConfig        `graphql:"... on StackConfigVendorAnsible"`
+			CloudFormation models.CloudFormationConfig `graphql:"... on StackConfigVendorCloudFormation"`
+			Kubernetes     models.KubernetesConfig     `graphql:"... on StackConfigVendorKubernetes"`
+			Pulumi         models.PulumiConfig         `graphql:"... on StackConfigVendorPulumi"`
+			Terraform      struct {
+				Version                    *string
+				WorkflowTool               *string
+				Workspace                  *string
+				UseSmartSanitization       bool
+				ExternalStateAccessEnabled bool
 			} `graphql:"... on StackConfigVendorTerraform"`
+			OpenTofu struct {
+				models.OpenTofuOptions
+				Version                    *string
+				WorkflowTool               *string `graphql:"openTofuWorkflowTool: workflowTool"`
+				Workspace                  *string
+				UseSmartSanitization       bool
+				ExternalStateAccessEnabled bool
+			} `graphql:"... on StackConfigVendorOpenTofu"`
 			Terragrunt struct {
-				TerraformVersion  *graphql.String `graphql:"terraformVersion"`
-				TerragruntVersion *graphql.String `graphql:"terragruntVersion"`
-				Tool              *graphql.String `graphql:"tool"`
+				models.TerragruntOptions
+				TerraformVersion     *string
+				TerragruntVersion    *string
+				Tool                 *string
+				UseSmartSanitization bool
 			} `graphql:"... on StackConfigVendorTerragrunt"`
 		} `graphql:"vendorConfig"`
 		Hooks struct {
@@ -153,7 +172,7 @@ type StackUpdateMutation struct {
 	} `graphql:"stackUpdate(id: $id, input: $input)"`
 }
 
-// Note: StateDownloadURL and StateUploadURL mutations now use rawMutate with input format
+// Note: StateDownloadURL and StateUploadURL mutations use rawRequest with input format
 // in client.go instead of typed structs, as the API changed to require input objects.
 
 // StackManagedStateImportMutation imports state into a stack.
@@ -193,10 +212,10 @@ type AzureIntegrationsQuery struct {
 type AWSIntegrationAttachmentsQuery struct {
 	AWSIntegration *struct {
 		AttachedStacks []struct {
-			StackID graphql.ID      `graphql:"stackId"`
+			StackID  graphql.ID      `graphql:"stackId"`
 			IsModule graphql.Boolean `graphql:"isModule"`
-			Read    graphql.Boolean `graphql:"read"`
-			Write   graphql.Boolean `graphql:"write"`
+			Read     graphql.Boolean `graphql:"read"`
+			Write    graphql.Boolean `graphql:"write"`
 		} `graphql:"attachedStacks"`
 	} `graphql:"awsIntegration(id: $id)"`
 }
@@ -213,4 +232,3 @@ type AzureIntegrationAttachmentsQuery struct {
 		} `graphql:"attachedStacks"`
 	} `graphql:"azureIntegration(id: $id)"`
 }
-

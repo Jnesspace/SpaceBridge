@@ -32,16 +32,11 @@ func newStacksEnableCmd() *cobra.Command {
 		Short: "Enable all disabled stacks in destination",
 		Long: `Enables all disabled stacks in the destination Spacelift account.
 
-Use this command after:
-  1. Creating stacks with is_disabled = true (Tofu apply)
-  2. Migrating state (spacebridge state migrate)
+This changes the destination stacks directly. The command includes all disabled
+stacks in the selected scope, including stacks disabled before migration.
 
-This command will:
-  1. Find all disabled stacks in the destination account
-  2. Enable each stack (set is_disabled = false)
-  3. Report success/failure for each stack
-
-Note: This command operates on the DESTINATION account.
+For a configuration generated with --disabled, restore the source settings by
+setting migration_complete = true and applying each affected space project or the flat project.
 
 Use --dry-run to see what would be enabled without making changes.`,
 		RunE: func(cmd *cobra.Command, args []string) error {

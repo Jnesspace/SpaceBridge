@@ -182,52 +182,6 @@ func (c *Client) URL() string {
 	return c.config.URL
 }
 
-// EnableExternalStateAccess enables external state access on a stack.
-func (c *Client) EnableExternalStateAccess(ctx context.Context, stack models.Stack) error {
-	// The mutation needs all required fields from StackInput
-	mutation := `mutation EnableExternalState(
-		$id: ID!,
-		$administrative: Boolean!,
-		$branch: String!,
-		$name: String!,
-		$repository: String!
-	) {
-		stackUpdate(id: $id, input: {
-			administrative: $administrative
-			branch: $branch
-			name: $name
-			repository: $repository
-			vendorConfig: {
-				terraform: {
-					externalStateAccessEnabled: true
-				}
-			}
-		}) {
-			id
-		}
-	}`
-
-	var result struct {
-		StackUpdate struct {
-			ID string `json:"id"`
-		} `json:"stackUpdate"`
-	}
-
-	variables := map[string]interface{}{
-		"id":             stack.ID,
-		"administrative": stack.Administrative,
-		"branch":         stack.Branch,
-		"name":           stack.Name,
-		"repository":     stack.Repository,
-	}
-
-	if err := c.rawMutate(ctx, mutation, variables, &result); err != nil {
-		return fmt.Errorf("failed to enable external state access: %w", err)
-	}
-
-	return nil
-}
-
 // GetStateDownloadURL gets a pre-signed URL to download stack state.
 func (c *Client) GetStateDownloadURL(ctx context.Context, stackID string) (string, error) {
 	mutation := `mutation GetStateDownloadURL($stackId: ID!) {
@@ -246,7 +200,7 @@ func (c *Client) GetStateDownloadURL(ctx context.Context, stackID string) (strin
 		"stackId": stackID,
 	}
 
-	if err := c.rawMutate(ctx, mutation, variables, &result); err != nil {
+	if err := c.rawRequest(ctx, mutation, variables, &result); err != nil {
 		return "", fmt.Errorf("failed to get state download URL: %w", err)
 	}
 
@@ -275,7 +229,7 @@ func (c *Client) GetStateUploadURL(ctx context.Context, stackID string) (*StateU
 		} `json:"stateUploadUrl"`
 	}
 
-	if err := c.rawMutate(ctx, mutation, nil, &result); err != nil {
+	if err := c.rawRequest(ctx, mutation, nil, &result); err != nil {
 		return nil, fmt.Errorf("failed to get state upload URL: %w", err)
 	}
 
@@ -297,7 +251,7 @@ func (c *Client) LockStack(ctx context.Context, stackID string) error {
 		"id": stackID,
 	}
 
-	if err := c.rawMutate(ctx, mutation, variables, nil); err != nil {
+	if err := c.rawRequest(ctx, mutation, variables, nil); err != nil {
 		return fmt.Errorf("failed to lock stack: %w", err)
 	}
 
@@ -316,7 +270,7 @@ func (c *Client) UnlockStack(ctx context.Context, stackID string) error {
 		"id": stackID,
 	}
 
-	if err := c.rawMutate(ctx, mutation, variables, nil); err != nil {
+	if err := c.rawRequest(ctx, mutation, variables, nil); err != nil {
 		return fmt.Errorf("failed to unlock stack: %w", err)
 	}
 
@@ -334,7 +288,7 @@ func (c *Client) ImportManagedState(ctx context.Context, stackID string, objectI
 		"state":   objectID,
 	}
 
-	if err := c.rawMutate(ctx, mutation, variables, nil); err != nil {
+	if err := c.rawRequest(ctx, mutation, variables, nil); err != nil {
 		return fmt.Errorf("failed to import managed state: %w", err)
 	}
 
@@ -388,103 +342,23 @@ func UploadStateToURL(ctx context.Context, uploadURL string, data io.Reader, con
 
 // EnableStack enables a disabled stack.
 func (c *Client) EnableStack(ctx context.Context, stack models.Stack) error {
-	mutation := `mutation EnableStack(
-		$id: ID!,
-		$administrative: Boolean!,
-		$branch: String!,
-		$name: String!,
-		$repository: String!
-	) {
-		stackUpdate(id: $id, input: {
-			administrative: $administrative
-			branch: $branch
-			name: $name
-			repository: $repository
-			isDisabled: false
-		}) {
-			id
-		}
+	mutation := `mutation EnableStack($id: ID!) {
+		stackEnable(id: $id) { id }
 	}`
-
-	var result struct {
-		StackUpdate struct {
-			ID string `json:"id"`
-		} `json:"stackUpdate"`
-	}
-
-	variables := map[string]interface{}{
-		"id":             stack.ID,
-		"administrative": stack.Administrative,
-		"branch":         stack.Branch,
-		"name":           stack.Name,
-		"repository":     stack.Repository,
-	}
-
-	if err := c.rawMutate(ctx, mutation, variables, &result); err != nil {
+	if err := c.rawRequest(ctx, mutation, map[string]interface{}{"id": stack.ID}, nil); err != nil {
 		return fmt.Errorf("failed to enable stack: %w", err)
 	}
-
 	return nil
 }
 
-// rawMutate executes a raw GraphQL mutation string.
-func (c *Client) rawMutate(ctx context.Context, mutation string, variables map[string]interface{}, result interface{}) error {
-	payload := map[string]interface{}{
-		"query":     mutation,
-		"variables": variables,
-	}
-
-	body, err := json.Marshal(payload)
+// rawRequest executes a GraphQL operation using the authenticated client.
+func (c *Client) rawRequest(ctx context.Context, operation string, variables map[string]interface{}, result interface{}) error {
+	data, err := c.graphql.ExecRaw(ctx, operation, variables)
 	if err != nil {
-		return fmt.Errorf("failed to marshal mutation: %w", err)
+		return err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/graphql", c.config.URL), nil)
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Body = &readCloser{data: body}
-	req.ContentLength = int64(len(body))
-
-	// Use the graphql client's underlying http client for auth
-	httpClient := &http.Client{
-		Transport: &spaceliftTransport{
-			baseURL:   c.config.URL,
-			keyID:     c.config.KeyID,
-			secretKey: c.config.SecretKey,
-			base:      http.DefaultTransport,
-		},
-		Timeout: 30 * time.Second,
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("mutation request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	var graphqlResult struct {
-		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&graphqlResult); err != nil {
-		return fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	if len(graphqlResult.Errors) > 0 {
-		return fmt.Errorf("GraphQL error: %s", graphqlResult.Errors[0].Message)
-	}
-
 	if result != nil {
-		if err := json.Unmarshal(graphqlResult.Data, result); err != nil {
-			return fmt.Errorf("failed to unmarshal result: %w", err)
-		}
+		return json.Unmarshal(data, result)
 	}
-
 	return nil
 }

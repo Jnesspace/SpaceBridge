@@ -16,35 +16,28 @@ func (s *Service) DiscoverStacks(ctx context.Context) ([]models.Stack, error) {
 	}
 
 	stacks := make([]models.Stack, 0, len(query.Stacks))
-	for _, st := range query.Stacks {
+	for i := range query.Stacks {
+		st := &query.Stacks[i]
 		vendorType := string(st.VendorConfig.Typename)
 
-		// Determine external state access based on vendor type
-		// Only Terraform vendor config has ExternalStateAccessEnabled
-		var externalStateAccess bool
-		if vendorType == "StackConfigVendorTerraform" {
-			externalStateAccess = bool(st.VendorConfig.Terraform.ExternalStateAccessEnabled)
-		}
-
 		stack := models.Stack{
-			ID:                         string(st.ID),
-			Name:                       string(st.Name),
-			Space:                      string(st.Space),
-			Branch:                     string(st.Branch),
-			Repository:                 string(st.Repository),
-			Namespace:                  string(st.Namespace),
-			Provider:                   string(st.Provider),
-			VendorType:                 vendorType,
-			Administrative:             bool(st.Administrative),
-			Autodeploy:                 bool(st.Autodeploy),
-			Autoretry:                  bool(st.Autoretry),
-			LocalPreviewEnabled:        bool(st.LocalPreviewEnabled),
-			ProtectFromDeletion:        bool(st.ProtectFromDeletion),
-			IsDisabled:                 bool(st.IsDisabled),
-			ManagesStateFile:           bool(st.ManagesStateFile),
-			ExternalStateAccessEnabled: externalStateAccess,
-			Labels:                     toStringSlice(st.Labels),
-			AdditionalProjectGlobs:     toStringSlice(st.AdditionalProjectGlobs),
+			ID:                     string(st.ID),
+			Name:                   string(st.Name),
+			Space:                  string(st.Space),
+			Branch:                 string(st.Branch),
+			Repository:             string(st.Repository),
+			Namespace:              string(st.Namespace),
+			Provider:               string(st.Provider),
+			VendorType:             vendorType,
+			Administrative:         bool(st.Administrative),
+			Autodeploy:             bool(st.Autodeploy),
+			Autoretry:              bool(st.Autoretry),
+			LocalPreviewEnabled:    bool(st.LocalPreviewEnabled),
+			ProtectFromDeletion:    bool(st.ProtectFromDeletion),
+			IsDisabled:             bool(st.IsDisabled),
+			ManagesStateFile:       bool(st.ManagesStateFile),
+			Labels:                 toStringSlice(st.Labels),
+			AdditionalProjectGlobs: toStringSlice(st.AdditionalProjectGlobs),
 			Hooks: models.Hooks{
 				AfterApply:    toStringSlice(st.Hooks.AfterApply),
 				BeforeApply:   toStringSlice(st.Hooks.BeforeApply),
@@ -78,40 +71,38 @@ func (s *Service) DiscoverStacks(ctx context.Context) ([]models.Stack, error) {
 			stack.RunnerImage = &img
 		}
 
-		// Version and workflow tool fields based on vendor type
+		vendor := &st.VendorConfig
 		switch vendorType {
 		case "StackConfigVendorTerraform":
-			if st.VendorConfig.Terraform.Version != nil {
-				v := string(*st.VendorConfig.Terraform.Version)
-				stack.TerraformVersion = &v
-			} else if st.TerraformVersion != nil {
-				// Fallback to top-level field
-				tv := string(*st.TerraformVersion)
-				stack.TerraformVersion = &tv
+			stack.TerraformVersion = vendor.Terraform.Version
+			if stack.TerraformVersion == nil {
+				stack.TerraformVersion = (*string)(st.TerraformVersion)
 			}
-			if st.VendorConfig.Terraform.WorkflowTool != nil {
-				wt := string(*st.VendorConfig.Terraform.WorkflowTool)
-				stack.WorkflowTool = &wt
-			}
+			stack.WorkflowTool = vendor.Terraform.WorkflowTool
+			stack.Workspace = vendor.Terraform.Workspace
+			stack.UseSmartSanitization = &vendor.Terraform.UseSmartSanitization
+			stack.ExternalStateAccessEnabled = vendor.Terraform.ExternalStateAccessEnabled
+		case "StackConfigVendorOpenTofu":
+			stack.OpenTofu = &vendor.OpenTofu.OpenTofuOptions
+			stack.TerraformVersion = vendor.OpenTofu.Version
+			stack.WorkflowTool = vendor.OpenTofu.WorkflowTool
+			stack.Workspace = vendor.OpenTofu.Workspace
+			stack.UseSmartSanitization = &vendor.OpenTofu.UseSmartSanitization
+			stack.ExternalStateAccessEnabled = vendor.OpenTofu.ExternalStateAccessEnabled
 		case "StackConfigVendorTerragrunt":
-			if st.VendorConfig.Terragrunt.TerraformVersion != nil {
-				v := string(*st.VendorConfig.Terragrunt.TerraformVersion)
-				stack.TerraformVersion = &v
-			}
-			if st.VendorConfig.Terragrunt.TerragruntVersion != nil {
-				v := string(*st.VendorConfig.Terragrunt.TerragruntVersion)
-				stack.TerragruntVersion = &v
-			}
-			if st.VendorConfig.Terragrunt.Tool != nil {
-				wt := string(*st.VendorConfig.Terragrunt.Tool)
-				stack.WorkflowTool = &wt
-			}
-		default:
-			// For other vendor types, use top-level TerraformVersion if present
-			if st.TerraformVersion != nil {
-				tv := string(*st.TerraformVersion)
-				stack.TerraformVersion = &tv
-			}
+			stack.Terragrunt = &vendor.Terragrunt.TerragruntOptions
+			stack.TerraformVersion = vendor.Terragrunt.TerraformVersion
+			stack.TerragruntVersion = vendor.Terragrunt.TerragruntVersion
+			stack.WorkflowTool = vendor.Terragrunt.Tool
+			stack.UseSmartSanitization = &vendor.Terragrunt.UseSmartSanitization
+		case "StackConfigVendorAnsible":
+			stack.Ansible = &vendor.Ansible
+		case "StackConfigVendorCloudFormation":
+			stack.CloudFormation = &vendor.CloudFormation
+		case "StackConfigVendorKubernetes":
+			stack.Kubernetes = &vendor.Kubernetes
+		case "StackConfigVendorPulumi":
+			stack.Pulumi = &vendor.Pulumi
 		}
 
 		// Attached contexts
