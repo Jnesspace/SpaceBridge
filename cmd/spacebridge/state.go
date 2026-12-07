@@ -11,7 +11,6 @@ import (
 	"github.com/jnesspace/spacebridge/internal/models"
 )
 
-
 // newStateCmd creates the state command group.
 func newStateCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -118,18 +117,15 @@ func runStatePlan(spaceFilter string) error {
 		stacks = filtered
 	}
 
-	var ready, blocked, skipped, nonTofu []string
-	readyStacks := make(map[string]bool)
+	var ready, blocked, skipped, unsupported []string
 
 	for _, stack := range stacks {
-		if !stack.ManagesStateFile {
+		if !stack.SupportsStateMigration() {
+			unsupported = append(unsupported, fmt.Sprintf("%s (%s)", stack.Name, friendlyVendorType(stack.VendorType)))
+		} else if !stack.ManagesStateFile {
 			skipped = append(skipped, stack.Name)
-		} else if !stack.IsTerraform() {
-			// Non-Terraform stacks (Ansible, Kubernetes, etc.) don't have TF state
-			nonTofu = append(nonTofu, fmt.Sprintf("%s (%s)", stack.Name, friendlyVendorType(stack.VendorType)))
 		} else if stack.ExternalStateAccessEnabled {
 			ready = append(ready, stack.Name)
-			readyStacks[stack.ID] = true
 		} else {
 			blocked = append(blocked, stack.Name)
 		}
@@ -160,7 +156,7 @@ func runStatePlan(spaceFilter string) error {
 		fmt.Println("\n  To enable, go to Stack Settings > Backend > Enable 'External State Access'")
 		fmt.Println("  Or use the Spacelift API/Tofu to enable it")
 	} else {
-		fmt.Println("  All managed-state stacks have external access enabled")
+		fmt.Println("  All supported managed-state stacks have external access enabled")
 	}
 
 	// Skipped stacks
@@ -175,11 +171,11 @@ func runStatePlan(spaceFilter string) error {
 		fmt.Println("  All stacks use Spacelift-managed state")
 	}
 
-	// Non-Tofu stacks
-	if len(nonTofu) > 0 {
-		fmt.Printf("\n○ N/A - Non-Tofu Stacks (%d stacks)\n", len(nonTofu))
-		fmt.Println("  These stacks don't use Tofu state:")
-		for _, name := range nonTofu {
+	// Vendors without single-file state migration
+	if len(unsupported) > 0 {
+		fmt.Printf("\n○ N/A - Unsupported stack vendors (%d stacks)\n", len(unsupported))
+		fmt.Println("  Single-file state migration is unavailable for these stack vendors:")
+		for _, name := range unsupported {
 			fmt.Printf("    • %s\n", name)
 		}
 	}
@@ -187,7 +183,7 @@ func runStatePlan(spaceFilter string) error {
 	// Summary
 	fmt.Println("\n─────────────────────────────────────────────────────────────")
 	fmt.Printf("Total: %d stacks | Ready: %d | Blocked: %d | Skipped: %d | N/A: %d\n",
-		len(stacks), len(ready), len(blocked), len(skipped), len(nonTofu))
+		len(stacks), len(ready), len(blocked), len(skipped), len(unsupported))
 
 	if len(blocked) > 0 {
 		fmt.Println("\n⚠️  Run: spacebridge state enable-access")
@@ -253,14 +249,14 @@ func runStateEnableAccess(spaceFilter string) error {
 	// Find blocked Terraform stacks (need full stack info for update)
 	var blocked []models.Stack
 	for _, stack := range stacks {
-		// Only Terraform stacks have externalStateAccessEnabled
-		if stack.ManagesStateFile && !stack.ExternalStateAccessEnabled && stack.IsTerraform() {
+		// Terraform and native OpenTofu expose the external state access setting.
+		if stack.ManagesStateFile && !stack.ExternalStateAccessEnabled && stack.SupportsStateMigration() {
 			blocked = append(blocked, stack)
 		}
 	}
 
 	if len(blocked) == 0 {
-		fmt.Println("\n✓ All managed-state stacks already have external access enabled!")
+		fmt.Println("\n✓ No supported managed-state stacks need external access enabled.")
 		return nil
 	}
 
@@ -293,7 +289,7 @@ func runStateEnableAccess(spaceFilter string) error {
 		return fmt.Errorf("%d stacks failed to update", failCount)
 	}
 
-	fmt.Println("\n✓ All stacks ready for state migration!")
+	fmt.Println("\n✓ External access is enabled for the selected supported stacks.")
 	fmt.Println("  Run: spacebridge state plan   # Verify all stacks are ready")
 	fmt.Println("  Run: spacebridge state migrate # Migrate state")
 
@@ -316,7 +312,7 @@ This command:
   4. Triggers state import on destination stacks
 
 Prerequisites:
-  - Destination stacks must already exist (run: Tofu apply on generated code)
+  - Destination workload stacks must already exist. Apply the generated space projects or the flat project first.
   - Source stacks must have external state access enabled (run: spacebridge state enable-access)
   - Both SOURCE_* and DESTINATION_* environment variables must be configured
 
@@ -377,6 +373,11 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 		return fmt.Errorf("failed to discover source stacks: %w", err)
 	}
 
+	sourceNameCount := make(map[string]int)
+	for _, stack := range sourceStacks {
+		sourceNameCount[stack.Name]++
+	}
+
 	// Filter source stacks by space if specified
 	if resolvedSpaceID != "" {
 		var filtered []models.Stack
@@ -394,9 +395,9 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 	}
 
 	// Build map of destination stacks by name
-	destStackMap := make(map[string]models.Stack)
+	destStackMap := make(map[string][]models.Stack)
 	for _, stack := range destStacks {
-		destStackMap[stack.Name] = stack
+		destStackMap[stack.Name] = append(destStackMap[stack.Name], stack)
 	}
 
 	// Find stacks eligible for migration
@@ -415,7 +416,7 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 			skipped = append(skipped, stack.Name+" (self-managed state)")
 			continue
 		}
-		if !stack.IsTerraform() {
+		if !stack.SupportsStateMigration() {
 			skipped = append(skipped, stack.Name+" ("+friendlyVendorType(stack.VendorType)+")")
 			continue
 		}
@@ -425,10 +426,18 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 		}
 
 		// Find matching destination stack
-		destStack, exists := destStackMap[stack.Name]
-		if !exists {
+		matches := destStackMap[stack.Name]
+		if len(matches) == 0 {
 			notInDest = append(notInDest, stack.Name)
 			continue
+		}
+
+		if sourceNameCount[stack.Name] != 1 || len(matches) != 1 {
+			return fmt.Errorf("ambiguous state migration for %q: %d source and %d destination stacks have this name", stack.Name, sourceNameCount[stack.Name], len(matches))
+		}
+		destStack := matches[0]
+		if !destStack.ManagesStateFile || !destStack.SupportsStateMigration() {
+			return fmt.Errorf("destination stack %q (%s) cannot receive managed Terraform state", destStack.Name, destStack.ID)
 		}
 
 		candidates = append(candidates, migrationCandidate{
@@ -456,7 +465,7 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 			for _, name := range notInDest {
 				fmt.Printf("    • %s\n", name)
 			}
-			fmt.Println("\n  Apply Tofu to create destination stacks first")
+			fmt.Println("\n  Apply the space projects or the flat project to create destination stacks first")
 		}
 		return nil
 	}
@@ -555,7 +564,9 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 		if err := destClient.ImportManagedState(ctx, c.Dest.ID, uploadResult.ObjectID); err != nil {
 			fmt.Printf("✗ Failed: %v\n", err)
 			// Try to unlock even if import failed
-			destClient.UnlockStack(ctx, c.Dest.ID)
+			if unlockErr := destClient.UnlockStack(ctx, c.Dest.ID); unlockErr != nil {
+				fmt.Printf("    Stack may remain locked: %v\n", unlockErr)
+			}
 			failCount++
 			continue
 		}
@@ -563,12 +574,11 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 
 		fmt.Print("    Unlocking stack... ")
 		if err := destClient.UnlockStack(ctx, c.Dest.ID); err != nil {
-			fmt.Printf("✗ Failed: %v\n", err)
-			// Don't count as failure since state was imported
-		} else {
-			fmt.Println("✓")
+			fmt.Printf("✗ State was imported but the stack could not be unlocked: %v\n", err)
+			failCount++
+			continue
 		}
-
+		fmt.Println("✓")
 		successCount++
 	}
 
@@ -583,7 +593,7 @@ func runStateMigrate(dryRun bool, spaceFilter string) error {
 	fmt.Println("\n✓ All states migrated successfully!")
 	fmt.Println("\nNext steps:")
 	fmt.Println("  1. Verify state in destination stacks (Spacelift UI > Stack > State)")
-	fmt.Println("  2. Enable stacks: spacebridge stacks enable")
+	fmt.Println("  2. For code generated with --disabled, set migration_complete = true and apply each affected space project or the flat project")
 	fmt.Println("  3. Trigger runs to verify infrastructure matches")
 
 	return nil

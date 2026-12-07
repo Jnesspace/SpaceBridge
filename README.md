@@ -1,16 +1,16 @@
 # SpaceBridge
 
-unofficial migration toolkit for Spacelift. Migrate stacks, contexts, policies, and OpenTofu state between Spacelift accounts.
+SpaceBridge is an unofficial toolkit for migrating stacks, contexts, policies, integrations, and managed OpenTofu state between Spacelift accounts.
 
 ## Important: Read Before Using
 
-**SpaceBridge is not a "run and deploy" tool.** It generates OpenTofu code that you must review and customize before applying.
+Review the generated OpenTofu and each destination plan before applying. By default, SpaceBridge creates a bootstrap project and independently managed admin stacks for populated spaces.
 
 ### What to expect:
 
 - **Review the output** - The generated code is a starting point. You'll likely need to modify it for your specific setup.
 
-- **Spaces are created by default** - If you previously managed spaces via an admin stack or other IaC, you may want to delete the generated space resources to avoid conflicts.
+- **Spaces are created by default** - The bootstrap owns the selected space hierarchy. Reconcile existing destination spaces with their current IaC owner before applying.
 
 - **VCS integration may differ** - Your destination account might use a different VCS setup (e.g., GitHub App instead of built-in GitHub). Use the `--config` flag to override VCS settings.
 
@@ -32,9 +32,11 @@ unofficial migration toolkit for Spacelift. Migrate stacks, contexts, policies, 
 - **OpenTofu Code Generation** - Generates Spacelift provider OpenTofu code from discovered resources
 - **Safe State Migration** - Streams OpenTofu state directly between accounts (no local disk storage)
 - **Space Filtering** - Migrate specific spaces and their children
-- **Disabled Stack Creation** - Creates stacks disabled to prevent runs before state is migrated
+- **Stack activation** - Disables destination stacks after creation and restores the source activation and autodeploy settings after migration.
 
 ## Installation
+
+SpaceBridge builds with Go 1.27.4.
 
 ```bash
 # Clone the repository
@@ -47,6 +49,25 @@ go build -o bin/spacebridge ./cmd/spacebridge
 # Or install directly
 go install ./cmd/spacebridge
 ```
+
+### Docker
+
+The image runs a stripped, static SpaceBridge binary as a non-root user on Distroless Static (Debian 13).
+
+```bash
+docker build -t spacebridge:local .
+docker run --rm spacebridge:local --help
+```
+
+To generate OpenTofu files from the source account, populate the `.env` file described below and mount an output directory. Running with your user and group IDs keeps the generated files writable on the host.
+
+```bash
+mkdir -p ./output
+docker run --rm --env-file .env --user "$(id -u):$(id -g)" \
+  -v "$PWD/output:/work" spacebridge:local generate --disabled -o /work
+```
+
+Review the output on the host, then follow the bootstrap deployment steps below.
 
 ## Configuration
 
@@ -64,122 +85,111 @@ DESTINATION_SPACELIFT_KEY_ID=your-api-key-id
 DESTINATION_SPACELIFT_SECRET_KEY=your-api-secret-key
 ```
 
-## Migration Workflow
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    SPACEBRIDGE MIGRATION WORKFLOW               │
-└─────────────────────────────────────────────────────────────────┘
-
-1. DISCOVER & GENERATE
-   ./bin/spacebridge generate -o ./Tofu/ --disabled
-
-2. ENABLE EXTERNAL STATE ACCESS (source)
-   ./bin/spacebridge state enable-access
-
-3. VERIFY READINESS
-   ./bin/spacebridge state plan
-
-4. APPLY Tofu (destination)
-   cd ./Tofu/ && tofu init && tofu apply
-
-5. MIGRATE STATE
-   cd .. && ./bin/spacebridge state migrate
-
-6. ENABLE STACKS (destination)
-   ./bin/spacebridge stacks enable
-```
-
-### Step-by-Step Guide
-
-#### 1. Generate Tofu Code
+OpenTofu reads its destination credentials from the provider environment. Load the destination settings above and run these exports in the same shell as OpenTofu.
 
 ```bash
-# Generate Tofu for ALL resources (stacks created disabled)
-spacebridge generate -o ./Tofu/ --disabled
-
-# Generate for a specific space only
-spacebridge generate -o ./Tofu/ --disabled -s your-space-id
+export SPACELIFT_API_KEY_ENDPOINT="${DESTINATION_SPACELIFT_URL:?set the destination URL}"
+export SPACELIFT_API_KEY_ID="${DESTINATION_SPACELIFT_KEY_ID:?set the destination key ID}"
+export SPACELIFT_API_KEY_SECRET="${DESTINATION_SPACELIFT_SECRET_KEY:?set the destination secret}"
 ```
 
-This creates:
-- `main.tf` - All Spacelift resources
-- `variables.tf` - Variable declarations for secrets
-- `secrets.auto.tfvars.template` - Template for secret values
-- `provider.tf` - Spacelift provider configuration
+If you generated a configuration with an older version of SpaceBridge, regenerate `provider.tf` or remove its literal API credentials before sharing it. Rotate a key if you previously shared or committed it.
 
-#### 2. Enable External State Access
+## Migration workflow
 
-Before state can be downloaded, external state access must be enabled on source stacks (applies to OpenTofu/Tofu stacks):
+### 1. Generate into an empty directory
 
 ```bash
-# Enable on all stacks
-spacebridge state enable-access
+spacebridge generate --disabled -o ./migration
 
-# Enable for specific space only
-spacebridge state enable-access -s your-space-id
+# Or use a saved manifest
+spacebridge export -o manifest.json
+spacebridge generate --disabled -m manifest.json -o ./migration-from-manifest
 ```
 
-#### 3. Verify Migration Readiness
+Use a fresh export of older manifests when you can. Early versions omitted vendor details. A stack without vendor or Terragrunt metadata is interpreted as Terraform.
+
+| Generated path | What it owns |
+| --- | --- |
+| `bootstrap/` | The selected space hierarchy, the admin stacks, their role grants and the dependency wiring between them. `layout.json` lists each project's directory and upstream projects. |
+| `spaces/<space>/` | One OpenTofu root and one managed-state admin stack per populated space. It owns the space's workload stacks, contexts, policies, integrations, and local attachments. |
+| `links/<space>/` | A separate root and admin stack when a relationship crosses project boundaries. It consumes IDs from upstream space projects through Spacelift dependency references. |
+
+The directory names use normalized source space IDs. All workload stacks in one space share that space’s admin state, regardless of how many stacks it contains. Separating cross-space attachments into links projects lets two spaces consume each other's resource IDs without creating a circular dependency between their admin stacks.
+
+**Already using the single-state layout?** Generate with `--layout flat` to keep the original resource addresses in one OpenTofu root. Compare the output with your deployed configuration and continue using the existing backend and workspace. Switching an applied flat deployment to independently managed roots requires moving or importing the existing state first.
+
+### 2. Prepare source state access
 
 ```bash
 spacebridge state plan
+spacebridge state enable-access       # Updates eligible blocked source stacks
+spacebridge state plan
 ```
 
-This shows:
-- **Ready** - Stacks with managed state + external access enabled
-- **Blocked** - Stacks needing external access enabled
-- **Skipped** - Self-managed state (uses external backend like S3)
-- **N/A** - Non-OpenTofu stacks (Ansible, Kubernetes, etc.)
+The plan groups stacks into ready, blocked, self-managed, and unsupported. Terraform and native OpenTofu stacks with Spacelift-managed state need external state access for download. For a filtered migration, pass `-s <source-space-id>` to each state command, including the dry run and migration below. Repeat for each selected descendant that contains eligible stacks.
 
-#### 4. Apply OpenTofu in Destination
+### 3. Deploy the bootstrap
 
-```bash
-cd ./Tofu/
+1. Review the generated directories. Publish the configuration tree to an existing destination Spacelift-managed repository, keeping the paths under `spaces/` and `links/` intact. Keep secret values, API credentials, saved plans, and state files out of the repository. [Creating and uploading to a Spacelift repo](https://docs.spacelift.io/concepts/repos/managing-repos)
+2. Configure the destination provider credentials in the shell running the bootstrap. Choose and retain the bootstrap's state backend for subsequent changes.
+3. Supply the bootstrap variables. For a repository with the generated tree at its root, put the following in `migration/bootstrap/admin.auto.tfvars`.
 
-# Fill in secret values
-cp secrets.auto.tfvars.template secrets.auto.tfvars
-# Edit secrets.auto.tfvars with actual values
-
-# Apply
-tofu init
-tofu plan
-tofu apply
+```hcl
+admin_repository     = "migration-config"
+space_admin_role_id  = "<destination-space-admin-role-id>"
+space_reader_role_id = "<destination-space-reader-role-id>"
 ```
 
-Stacks are created **disabled** (`is_disabled = true`) so they won't run before state is migrated.
-
-#### 5. Migrate State
+Use the destination's built-in Space admin role ID. Supply the Space reader role ID when links need access to a different upstream space. The admin repository uses `main`. The stack name prefix defaults to `spacebridge-admin`. Set `admin_prefix` to customize it. If you publish the generated tree under a subdirectory, set `project_root_prefix` to its repository-relative path, such as `migration`. These variables configure the generated admin stacks. The `--config` VCS override configures the **migrated workload stacks**.
 
 ```bash
-# Preview what will be migrated
+tofu -chdir=migration/bootstrap init
+tofu -chdir=migration/bootstrap plan -out=bootstrap.plan
+tofu -chdir=migration/bootstrap apply bootstrap.plan
+```
+
+The bootstrap identity needs permission to create the destination spaces, admin stacks, role grants, and dependency wiring. Each child admin runs with the Space admin role in its own space. A links admin also receives reader access in its upstream spaces. Verify that destination space inheritance permits any shared contexts, policies, or integrations to attach to their consuming stacks.
+
+### 4. Apply the space projects, then their links
+
+For each `spaces/<space>/` that contains a `secrets.auto.tfvars.template`, read the variable names and set the corresponding sensitive `TF_VAR_<name>` environment variables on that destination admin stack. For example, the variable `secret_shared_TOKEN` is supplied as `TF_VAR_secret_shared_TOKEN`. Secret values belong to the admin stack that owns the context.
+
+Trigger, review, and confirm tracked runs on the generated space admin stacks. Once the producing stacks have applied and exported their resource IDs, review and confirm runs on the dependent links admin stacks. `bootstrap/layout.json` identifies the producers for each project. A bootstrap apply alone creates the admin stacks. Their runs create the workload resources and attachments.
+
+With `--disabled`, each space project defaults `migration_complete` to `false`. OpenTofu creates each workload stack with autodeploy off, then disables it using `spacelift_stack_activator`. A run can be triggered between those operations. Keep workload run triggers quiet during the initial applies and confirm the workload stacks are disabled before moving state.
+
+### 5. Migrate state
+
+```bash
 spacebridge state migrate --dry-run
-
-# Migrate all states
 spacebridge state migrate
-
-# Migrate specific space only
-spacebridge state migrate -s your-space-id
 ```
 
-State is streamed directly from source to destination - never written to disk.
+Review the destination matches in the dry run. The migration streams eligible states directly between the accounts and imports each into its destination stack.
 
-#### 6. Enable Stacks
+### 6. Restore stack activation per space
+
+After verifying the state for a space, set `TF_VAR_migration_complete=true` on that space's admin stack, or commit `migration_complete = true` in a `migration.auto.tfvars` file inside its `spaces/<space>/` project. Review and confirm a tracked run for that space. Keep the setting for subsequent applies. This restores the source activation and autodeploy settings, including stacks that were already disabled.
+
+Trigger a proposed run on representative migrated workload stacks and check the plan against the expected infrastructure.
+
+### Deploying a flat layout
+
+Use these steps for a configuration generated with `--layout flat`. The output directory itself is the OpenTofu root. It contains `main.tf`, `provider.tf`, `variables.tf`, and `secrets.auto.tfvars.template`.
 
 ```bash
-# Preview
-spacebridge stacks enable --dry-run
-
-# Enable all disabled stacks
-spacebridge stacks enable
-
-# Enable specific space only
-spacebridge stacks enable -s your-space-id
+spacebridge generate --layout flat --disabled -o ./flat
+# For an existing deployment, use its backend, workspace, and local configuration.
+# Supply write-only variables using TF_VAR_... or a private secrets.auto.tfvars.
+tofu -chdir=flat init
+tofu -chdir=flat plan -out=migration.plan
+tofu -chdir=flat apply migration.plan
+spacebridge state migrate --dry-run
+spacebridge state migrate
 ```
 
-#### 7. Verify
-
-Trigger a plan on key stacks - they should show "No changes" if state was migrated correctly.
+After state verification, set `migration_complete = true` in `flat/migration.auto.tfvars` and review and apply the new flat plan.
 
 ## Commands Reference
 
@@ -206,8 +216,9 @@ spacebridge generate [flags]
 
 Flags:
   -o, --output string     Output directory (default "./generated")
+      --layout string     Output layout: spaces (default) or flat
   -m, --manifest string   Input manifest file (optional)
-  -d, --disabled          Create stacks as disabled for safe migration
+  -d, --disabled          Disable stacks after creation until migration is complete
   -s, --space string      Only include resources from this space
   -c, --config string     Migration config YAML file for VCS overrides
 ```
@@ -275,9 +286,11 @@ spacebridge state migrate [--dry-run] [-s space-id]
 ### Stacks Commands
 
 ```bash
-# Enable disabled stacks in destination
+# Directly enable all disabled destination stacks in scope
 spacebridge stacks enable [--dry-run] [-s space-id]
 ```
+
+This command changes stacks directly, including those disabled before migration. For stacks managed by generated OpenTofu, use the `migration_complete` setting to restore the source configuration durably.
 
 ### Global Flags
 
@@ -287,20 +300,21 @@ spacebridge stacks enable [--dry-run] [-s space-id]
 
 ## Space Filtering
 
-All commands support `-s, --space` to filter by space ID:
+Use `-s, --space` on `generate`, the state commands, or `stacks enable`:
 
 ```bash
 # List available spaces
 spacebridge discover spaces
 
 # Migrate only a specific space
-spacebridge generate -o ./Tofu/ --disabled -s demo-01K31FVPGCF3656DERFW7YZ0D4
-spacebridge state enable-access -s demo-01K31FVPGCF3656DERFW7YZ0D4
-spacebridge state migrate -s demo-01K31FVPGCF3656DERFW7YZ0D4
-spacebridge stacks enable -s demo-01K31FVPGCF3656DERFW7YZ0D4
+spacebridge generate -o ./Tofu/ --disabled -s example-space-id
+spacebridge state enable-access -s example-space-id
+spacebridge state migrate -s example-space-id
 ```
 
-**Note:** The `generate` command includes child spaces automatically when filtering.
+`generate --space` includes stacks from the selected space and its descendants. It also includes their attached contexts, policies, and cloud integrations, along with the parent spaces needed to recreate the hierarchy. The state commands and `stacks enable` filter by the exact space.
+
+When a selected stack depends on a stack outside the export, the consuming project looks up its existing destination stack by slug. If the destination slug differs, update the value in the `external_dependency` map in the consuming project's `inputs.tf` before planning. Grant the consuming admin read access to that external stack. In the flat layout the lookup lives in `main.tf`. Dependencies between exported stacks use local resource references or the generated cross-space links.
 
 ## State Migration Details
 
@@ -321,52 +335,11 @@ For stacks using external backends (S3, GCS, etc.):
 
 ### Non-OpenTofu Stacks
 
-Ansible, Kubernetes, Pulumi, and CloudFormation stacks don't have OpenTofu state - they're skipped automatically.
+SpaceBridge generates configuration for all seven stack vendors. Single-file state migration supports Terraform and native OpenTofu. Native Terragrunt uses separate state handling and its API does not support single-file state import. Ansible, Kubernetes, Pulumi, and CloudFormation stacks are also skipped.
 
-## Handling Secrets
+## Handling secrets
 
-Secrets (write-only config values) cannot be read from the API. SpaceBridge:
-1. Detects secrets during discovery
-2. Creates variable declarations in `variables.tf`
-3. Creates a template file `secrets.auto.tfvars.template`
-
-You must manually fill in secret values before applying.
-
-## Example: Full Migration
-
-```bash
-# 1. Set up environment
-export SOURCE_SPACELIFT_URL=https://old-account.app.spacelift.io
-export SOURCE_SPACELIFT_KEY_ID=...
-export SOURCE_SPACELIFT_SECRET_KEY=...
-export DESTINATION_SPACELIFT_URL=https://new-account.app.spacelift.io
-export DESTINATION_SPACELIFT_KEY_ID=...
-export DESTINATION_SPACELIFT_SECRET_KEY=...
-
-# 2. Generate Tofu (stacks disabled)
-spacebridge generate -o ./migration/ --disabled
-
-# 3. Enable external state access on source
-spacebridge state enable-access
-
-# 4. Verify all stacks ready
-spacebridge state plan
-
-# 5. Apply OpenTofu to create resources in destination
-cd ./migration/
-cp secrets.auto.tfvars.template secrets.auto.tfvars
-# Edit secrets.auto.tfvars
-tofu init && tofu apply
-
-# 6. Migrate state
-cd ..
-spacebridge state migrate
-
-# 7. Enable stacks
-spacebridge stacks enable
-
-# 8. Verify - trigger plans on stacks, should show no changes
-```
+Write-only context values are omitted by the source API. Each space admin project that needs these values includes matching variable declarations and a `secrets.auto.tfvars.template`. Supply the values to the owning admin stack as sensitive environment variables before its first apply. With a flat layout, supply all values to that root.
 
 ## Troubleshooting
 
@@ -377,7 +350,7 @@ Stack Settings > Backend > Enable "External State Access"
 
 ### "Stack not found in destination"
 
-Ensure you've run `tofu apply` to create the destination stacks before migrating state.
+Confirm the destination space admin runs have applied and created the workload stacks. In a flat layout, confirm the flat root has applied.
 
 ### "Destination configuration error"
 
@@ -385,6 +358,4 @@ Set the `DESTINATION_*` environment variables. These are required for `state mig
 
 ### Secrets not migrating
 
-Secrets (write-only values) cannot be read from the API. Fill them in manually in `secrets.auto.tfvars`.
-
- 
+Supply each write-only value on the admin stack that owns its context, using the variable names in that project's template.

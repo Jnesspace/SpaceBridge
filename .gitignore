@@ -1,4 +1,5 @@
 # Binaries
+/spacebridge
 bin/
 *.exe
 *.exe~
@@ -42,6 +43,9 @@ generated-from-manifest/
 *.tfvars
 !*.tfvars.template
 .Tofu/
+.terraform/
+*.tfplan
+*.plan
 *.tfstate
 *.tfstate.*
 Tofu

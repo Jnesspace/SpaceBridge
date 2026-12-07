@@ -5,17 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/jnesspace/spacebridge/internal/discovery"
 	"github.com/jnesspace/spacebridge/internal/generator"
-	"github.com/jnesspace/spacebridge/internal/models"
 	"github.com/jnesspace/spacebridge/pkg/config"
 )
 
 var (
 	generateDir     string
+	generateLayout  string
 	manifestInput   string
 	disableStacks   bool
 	filterSpace     string
@@ -30,26 +32,25 @@ func newGenerateCmd() *cobra.Command {
 		Long: `Generate Tofu code using the Spacelift provider from a manifest file
 or directly from the source Spacelift account.
 
-The generated code includes:
-  - main.tf:      All Spacelift resources (spaces, stacks, contexts, policies)
-  - variables.tf: Variable declarations for secrets
-  - secrets.auto.tfvars.template: Template for secret values
-  - provider.tf:  Spacelift provider configuration
+The default spaces layout creates a bootstrap project and an independent admin
+stack project for each space with exported resources. Separate links projects manage cross-space relationships.
+Use --layout flat to generate a single OpenTofu project.
 
-Example usage:
-  # Generate from live discovery (stacks disabled for safe migration)
+Examples:
+  # Generate per-space projects with stacks disabled during migration
   spacebridge generate -o ./tofu/ --disabled
 
-  # Generate from existing manifest
-  spacebridge generate -m manifest.json -o ./tofu/
+  # Generate a single project from a saved manifest
+  spacebridge generate -m manifest.json -o ./tofu/ --layout flat
 
   # Generate with VCS override (e.g., use GitHub App instead of built-in)
   spacebridge generate -o ./tofu/ -c spacebridge.yaml`,
 		RunE: runGenerate,
 	}
 	cmd.Flags().StringVarP(&generateDir, "output", "o", "./generated", "Output directory for Tofu files")
+	cmd.Flags().StringVar(&generateLayout, "layout", "spaces", "Output layout: spaces (per-space admin stacks) or flat (one project)")
 	cmd.Flags().StringVarP(&manifestInput, "manifest", "m", "", "Input manifest file (optional, discovers fresh if not provided)")
-	cmd.Flags().BoolVarP(&disableStacks, "disabled", "d", false, "Create stacks as disabled for safe state migration")
+	cmd.Flags().BoolVarP(&disableStacks, "disabled", "d", false, "Disable stacks after creation until migration is complete")
 	cmd.Flags().StringVarP(&filterSpace, "space", "s", "", "Only include resources from this space (and its children)")
 	cmd.Flags().StringVarP(&migrationConfig, "config", "c", "", "Migration config YAML file for VCS overrides")
 	return cmd
@@ -57,6 +58,10 @@ Example usage:
 
 // runGenerate generates Tofu code from a manifest.
 func runGenerate(cmd *cobra.Command, args []string) error {
+	if generateLayout != "spaces" && generateLayout != "flat" {
+		return fmt.Errorf("unknown layout %q: choose spaces or flat", generateLayout)
+	}
+
 	var manifest *discovery.Manifest
 
 	if manifestInput != "" {
@@ -90,30 +95,18 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	// Apply space filter if specified
 	if filterSpace != "" {
 		fmt.Printf("Filtering to space: %s (and children)\n", filterSpace)
-		manifest = filterManifestBySpace(manifest, filterSpace)
-		if len(manifest.Stacks) == 0 && len(manifest.Contexts) == 0 && len(manifest.Policies) == 0 {
-			return fmt.Errorf("no resources found in space '%s'", filterSpace)
+		var err error
+		manifest, err = filterManifestBySpace(manifest, filterSpace)
+		if err != nil {
+			return err
 		}
 	}
 
-	// Count secrets for summary
-	secretCount := 0
-	for _, ctx := range manifest.Contexts {
-		for _, cfg := range ctx.Config {
-			if cfg.WriteOnly {
-				secretCount++
-			}
-		}
-	}
+	secretCount := manifest.SecretsCount()
 
 	// Generate Tofu code
 	fmt.Printf("\nGenerating Tofu code to: %s\n", generateDir)
 	gen := generator.New(manifest, generateDir).WithSafeMode(disableStacks)
-
-	// Use destination config if available for provider.tf
-	if cfg.HasDestination() {
-		gen.WithDestinationConfig(&cfg.Destination)
-	}
 
 	// Load migration config if provided
 	if migrationConfig != "" {
@@ -131,25 +124,25 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if err := gen.Generate(); err != nil {
+	generate := gen.Generate
+	if generateLayout == "flat" {
+		generate = gen.GenerateFlat
+	}
+	if err := generate(); err != nil {
 		return fmt.Errorf("failed to generate Tofu code: %w", err)
 	}
 
-	// Count stacks with managed state, autodeploy, and external state access
+	// Count stacks that have managed state and need external state access.
 	managedStateCount := 0
-	autodeployCount := 0
 	needsAccessCount := 0
 	var needsAccessStacks []string
 	for _, stack := range manifest.Stacks {
-		if stack.ManagesStateFile && stack.IsTerraform() {
+		if stack.ManagesStateFile && stack.SupportsStateMigration() {
 			managedStateCount++
 			if !stack.ExternalStateAccessEnabled {
 				needsAccessCount++
 				needsAccessStacks = append(needsAccessStacks, stack.Name)
 			}
-		}
-		if stack.Autodeploy {
-			autodeployCount++
 		}
 	}
 
@@ -172,11 +165,8 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 
 	if disableStacks {
 		fmt.Println("\n🔒 Safe migration mode enabled:")
-		fmt.Printf("   - All stacks created with autodeploy = false\n")
-		if autodeployCount > 0 {
-			fmt.Printf("   - %d stacks need autodeploy re-enabled after migration\n", autodeployCount)
-			fmt.Printf("   - See autodeploy_re_enable.tf.disabled\n")
-		}
+		fmt.Println("   - With migration_complete = false (the default), autodeploy is off.")
+		fmt.Println("   - OpenTofu disables each stack after creating it. Wait for the apply to finish before migrating state.")
 		fmt.Printf("   - %d stacks with Spacelift-managed state can be migrated\n", managedStateCount)
 
 		if needsAccessCount > 0 {
@@ -192,204 +182,169 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 
 	if secretCount > 0 {
 		fmt.Printf("\n⚠️  %d secret values require manual entry.\n", secretCount)
-		fmt.Println("   Edit secrets.auto.tfvars.template and rename to secrets.auto.tfvars")
+		if generateLayout == "spaces" {
+			fmt.Println("   Set a write-only TF_VAR_<name> environment variable on the owning admin stack for each entry in its secrets.auto.tfvars.template.")
+		} else {
+			fmt.Println("   Copy secrets.auto.tfvars.template to secrets.auto.tfvars and fill in the values.")
+		}
 	}
 
 	fmt.Println("\nNext steps:")
-	fmt.Printf("  1. cd %s\n", generateDir)
-	fmt.Println("  2. Review and modify generated code as needed")
-	if secretCount > 0 {
-		fmt.Println("  3. Fill in secret values in secrets.auto.tfvars")
-		fmt.Println("  4. Tofu init && Tofu plan && Tofu apply")
+	if generateLayout == "spaces" {
+		fmt.Printf("  Review the projects in %s and commit the generated configuration to the destination admin repository.\n", generateDir)
+		fmt.Println("  Set the destination repository and role IDs in bootstrap/, then run tofu init, tofu plan, and tofu apply there.")
+		fmt.Println("  Apply the space admin stacks, then apply their dependent links projects.")
 	} else {
-		fmt.Println("  3. Tofu init && Tofu plan && Tofu apply")
+		fmt.Printf("  Review the generated project in %s.\n", generateDir)
+		fmt.Println("  Run tofu init, tofu plan, and tofu apply there to create the destination resources.")
 	}
-	if disableStacks && managedStateCount > 0 {
-		step := 5
-		if secretCount > 0 {
-			step = 5
-		} else {
-			step = 4
+	if disableStacks && len(manifest.Stacks) > 0 {
+		if managedStateCount > 0 {
+			fmt.Println("  Run spacebridge state plan and preview with spacebridge state migrate --dry-run before migrating.")
 		}
-		fmt.Printf("  %d. spacebridge state enable-access  # Enable external state access on source\n", step)
-		step++
-		fmt.Printf("  %d. spacebridge state plan           # Preview state migration\n", step)
-		step++
-		fmt.Printf("  %d. spacebridge state migrate        # Migrate state to new stacks\n", step)
-		step++
-		if autodeployCount > 0 {
-			fmt.Printf("  %d. Rename autodeploy_re_enable.tf.disabled → .tf\n", step)
-			step++
-			fmt.Printf("  %d. tofu apply                       # Re-enable autodeploy\n", step)
+		if generateLayout == "spaces" {
+			fmt.Println("  After migration, set TF_VAR_migration_complete=true on each affected space admin stack and apply it.")
+		} else {
+			fmt.Println("  After migration, set migration_complete = true in migration.auto.tfvars and apply the project.")
 		}
 	}
 
 	return nil
 }
 
-// filterManifestBySpace filters a manifest to only include resources in the given space,
-// its ancestors (so the hierarchy can be created), and its descendants.
-func filterManifestBySpace(manifest *discovery.Manifest, spaceID string) *discovery.Manifest {
+// filterManifestBySpace selects the subtree's resources, the resources attached to its
+// stacks, and the space hierarchy needed to place those resources in the destination.
+func filterManifestBySpace(manifest *discovery.Manifest, spaceID string) (*discovery.Manifest, error) {
 	if spaceID == "" {
-		return manifest
+		return manifest, nil
 	}
 
-	// Build a map of space ID -> space for quick lookups
-	spaceMap := make(map[string]models.Space)
+	// Older manifests omit the space ID for root-owned resources.
+	ownerSpace := func(id string) string {
+		if id == "" {
+			return "root"
+		}
+		return id
+	}
+	parents := make(map[string]string)
+	children := make(map[string][]string)
 	for _, space := range manifest.Spaces {
-		spaceMap[space.ID] = space
-	}
-
-	// Build a set of spaces to include
-	includedSpaces := make(map[string]bool)
-	includedSpaces[spaceID] = true
-
-	// Track ancestor spaces separately (for inheriting integrations from upstream)
-	ancestorSpaces := make(map[string]bool)
-	ancestorSpaces["root"] = true // Root is always an ancestor
-
-	// Include ancestor spaces (walk UP the tree) so the hierarchy can be created
-	currentSpaceID := spaceID
-	for currentSpaceID != "" && currentSpaceID != "root" {
-		if space, exists := spaceMap[currentSpaceID]; exists {
-			includedSpaces[currentSpaceID] = true
-			ancestorSpaces[currentSpaceID] = true
-			if space.ParentSpace != nil {
-				currentSpaceID = *space.ParentSpace
-				ancestorSpaces[currentSpaceID] = true
-			} else {
-				break
-			}
-		} else {
-			break
+		if space.ID == "root" {
+			continue
 		}
+		parent := "root"
+		if space.ParentSpace != nil && *space.ParentSpace != "" {
+			parent = *space.ParentSpace
+		}
+		parents[space.ID] = parent
+		children[parent] = append(children[parent], space.ID)
+	}
+	if _, ok := parents[spaceID]; !ok && spaceID != "root" {
+		return nil, fmt.Errorf("space %q not found in manifest", spaceID)
 	}
 
-	// Find all child spaces recursively (walk DOWN the tree)
-	changed := true
-	for changed {
-		changed = false
-		for _, space := range manifest.Spaces {
-			if space.ParentSpace != nil && includedSpaces[*space.ParentSpace] && !includedSpaces[space.ID] {
-				includedSpaces[space.ID] = true
-				changed = true
+	subtree := map[string]bool{spaceID: true}
+	queue := []string{spaceID}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		for _, child := range children[id] {
+			if !subtree[child] {
+				subtree[child] = true
+				queue = append(queue, child)
 			}
 		}
 	}
 
-	// Filter stacks and collect attached context/policy IDs
-	var filteredStacks []models.Stack
-	requiredContextIDs := make(map[string]bool)
-	requiredPolicyIDs := make(map[string]bool)
+	filtered := &discovery.Manifest{SourceURL: manifest.SourceURL}
+	type reference struct{ kind, id string }
+	attached := make(map[reference]bool)
 	for _, stack := range manifest.Stacks {
-		if includedSpaces[stack.Space] {
-			filteredStacks = append(filteredStacks, stack)
-			// Collect context IDs from attachments
-			for _, attachment := range stack.AttachedContexts {
-				requiredContextIDs[attachment.ContextID] = true
-			}
-			// Collect policy IDs from attachments
-			for _, attachment := range stack.AttachedPolicies {
-				requiredPolicyIDs[attachment.PolicyID] = true
-			}
+		if !subtree[ownerSpace(stack.Space)] {
+			continue
+		}
+		filtered.Stacks = append(filtered.Stacks, stack)
+		for _, a := range stack.AttachedContexts {
+			attached[reference{"context", a.ContextID}] = true
+		}
+		for _, a := range stack.AttachedPolicies {
+			attached[reference{"policy", a.PolicyID}] = true
+		}
+		for _, a := range stack.AttachedAWSIntegrations {
+			attached[reference{"AWS integration", a.IntegrationID}] = true
+		}
+		for _, a := range stack.AttachedAzureIntegrations {
+			attached[reference{"Azure integration", a.IntegrationID}] = true
 		}
 	}
 
-	// Build a map of context/policy ID -> space for lookups
-	contextSpaceMap := make(map[string]string)
+	requiredSpaces := make(map[string]bool)
+	for id := range subtree {
+		requiredSpaces[id] = true
+	}
+	include := func(kind, id, space string) bool {
+		space = ownerSpace(space)
+		ref := reference{kind, id}
+		if !subtree[space] && !attached[ref] {
+			return false
+		}
+		delete(attached, ref)
+		requiredSpaces[space] = true
+		return true
+	}
 	for _, ctx := range manifest.Contexts {
-		contextSpaceMap[ctx.ID] = ctx.Space
+		if include("context", ctx.ID, ctx.Space) {
+			filtered.Contexts = append(filtered.Contexts, ctx)
+		}
 	}
-	policySpaceMap := make(map[string]string)
 	for _, policy := range manifest.Policies {
-		policySpaceMap[policy.ID] = policy.Space
-	}
-
-	// Include spaces for required contexts/policies and their ancestors
-	for contextID := range requiredContextIDs {
-		if spaceID, exists := contextSpaceMap[contextID]; exists {
-			// Walk up the tree to include all ancestors
-			currentSpaceID := spaceID
-			for currentSpaceID != "" && currentSpaceID != "root" {
-				if space, exists := spaceMap[currentSpaceID]; exists {
-					includedSpaces[currentSpaceID] = true
-					if space.ParentSpace != nil {
-						currentSpaceID = *space.ParentSpace
-					} else {
-						break
-					}
-				} else {
-					break
-				}
-			}
+		if include("policy", policy.ID, policy.Space) {
+			filtered.Policies = append(filtered.Policies, policy)
 		}
 	}
-	for policyID := range requiredPolicyIDs {
-		if spaceID, exists := policySpaceMap[policyID]; exists {
-			// Walk up the tree to include all ancestors
-			currentSpaceID := spaceID
-			for currentSpaceID != "" && currentSpaceID != "root" {
-				if space, exists := spaceMap[currentSpaceID]; exists {
-					includedSpaces[currentSpaceID] = true
-					if space.ParentSpace != nil {
-						currentSpaceID = *space.ParentSpace
-					} else {
-						break
-					}
-				} else {
-					break
-				}
-			}
+	for _, aws := range manifest.AWSIntegrations {
+		if include("AWS integration", aws.ID, aws.Space) {
+			filtered.AWSIntegrations = append(filtered.AWSIntegrations, aws)
 		}
 	}
+	for _, azure := range manifest.AzureIntegrations {
+		if include("Azure integration", azure.ID, azure.Space) {
+			filtered.AzureIntegrations = append(filtered.AzureIntegrations, azure)
+		}
+	}
+	if len(attached) > 0 {
+		var missing []string
+		for ref := range attached {
+			missing = append(missing, fmt.Sprintf("%s %q", ref.kind, ref.id))
+		}
+		sort.Strings(missing)
+		return nil, fmt.Errorf("manifest is missing resources attached to selected stacks: %s", strings.Join(missing, ", "))
+	}
 
-	// Filter spaces (now includes spaces needed for attached contexts/policies)
-	var filteredSpaces []models.Space
+	// Add ancestors only after resource selection. Their siblings and other
+	// resources are outside the requested subtree.
+	hierarchy := map[string]bool{"root": true}
+	for id := range requiredSpaces {
+		path := make(map[string]bool)
+		for !hierarchy[id] {
+			if path[id] {
+				return nil, fmt.Errorf("cycle in manifest space hierarchy at %q", id)
+			}
+			parent, ok := parents[id]
+			if !ok {
+				return nil, fmt.Errorf("manifest is missing required space %q", id)
+			}
+			path[id] = true
+			id = parent
+		}
+		for ancestor := range path {
+			hierarchy[ancestor] = true
+		}
+	}
 	for _, space := range manifest.Spaces {
-		if includedSpaces[space.ID] {
-			filteredSpaces = append(filteredSpaces, space)
+		if hierarchy[space.ID] {
+			filtered.Spaces = append(filtered.Spaces, space)
 		}
 	}
-
-	// Filter contexts: include if in filtered space OR attached to a filtered stack
-	var filteredContexts []models.Context
-	for _, ctx := range manifest.Contexts {
-		if includedSpaces[ctx.Space] || requiredContextIDs[ctx.ID] {
-			filteredContexts = append(filteredContexts, ctx)
-		}
-	}
-
-	// Filter policies: include if in filtered space OR attached to a filtered stack
-	var filteredPolicies []models.Policy
-	for _, policy := range manifest.Policies {
-		if includedSpaces[policy.Space] || requiredPolicyIDs[policy.ID] {
-			filteredPolicies = append(filteredPolicies, policy)
-		}
-	}
-
-	// Filter AWS integrations: include if in filtered space OR in an ancestor space (inherited)
-	var filteredAWSIntegrations []models.AWSIntegration
-	for _, integration := range manifest.AWSIntegrations {
-		if includedSpaces[integration.Space] || ancestorSpaces[integration.Space] {
-			filteredAWSIntegrations = append(filteredAWSIntegrations, integration)
-		}
-	}
-
-	// Filter Azure integrations: include if in filtered space OR in an ancestor space (inherited)
-	var filteredAzureIntegrations []models.AzureIntegration
-	for _, integration := range manifest.AzureIntegrations {
-		if includedSpaces[integration.Space] || ancestorSpaces[integration.Space] {
-			filteredAzureIntegrations = append(filteredAzureIntegrations, integration)
-		}
-	}
-
-	return &discovery.Manifest{
-		SourceURL:         manifest.SourceURL,
-		Spaces:            filteredSpaces,
-		Stacks:            filteredStacks,
-		Contexts:          filteredContexts,
-		Policies:          filteredPolicies,
-		AWSIntegrations:   filteredAWSIntegrations,
-		AzureIntegrations: filteredAzureIntegrations,
-	}
+	return filtered, nil
 }
